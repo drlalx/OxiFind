@@ -14,7 +14,10 @@ use std::{
 use crate::{
     persistence::AppSettings,
     platform::mounts::{default_local_roots, default_system_exclusions, is_path_excluded},
-    search::{EntryMetadata, IndexIssue, IndexSource, IndexUpdate, JournalCheckpoint, SearchEntry},
+    search::{
+        EntryMetadata, IndexIssue, IndexSource, IndexUpdate, JournalCheckpoint, SearchEntry,
+        metadata_modified_unix_secs,
+    },
     watcher::DirectoryWatcher,
 };
 
@@ -358,6 +361,8 @@ fn worker_loop(
                     let metadata = entry.metadata().ok();
                     let attributes = compute_attributes(&path, &file_type, metadata.as_ref());
                     let file_id = compute_file_id(metadata.as_ref());
+                    let size = compute_size(&file_type, metadata.as_ref());
+                    let modified_unix_secs = compute_modified_unix_secs(metadata.as_ref());
 
                     let display = path.display().to_string();
                     let name = path
@@ -377,6 +382,8 @@ fn worker_loop(
                             full_path: path.clone(),
                             volume_identity: None,
                             attributes,
+                            size,
+                            modified_unix_secs,
                         },
                     });
 
@@ -507,6 +514,21 @@ pub(crate) fn compute_file_id(metadata: Option<&fs::Metadata>) -> Option<u128> {
         let _ = metadata;
         None
     }
+}
+
+pub(crate) fn compute_size(
+    file_type: &fs::FileType,
+    metadata: Option<&fs::Metadata>,
+) -> Option<u64> {
+    if file_type.is_dir() {
+        None
+    } else {
+        metadata.map(fs::Metadata::len)
+    }
+}
+
+pub(crate) fn compute_modified_unix_secs(metadata: Option<&fs::Metadata>) -> Option<i64> {
+    metadata.and_then(metadata_modified_unix_secs)
 }
 
 #[cfg(test)]
@@ -730,5 +752,34 @@ mod tests {
             &[],
             &["node_modules".to_owned()],
         ));
+    }
+
+    #[test]
+    fn captures_size_for_files_only_and_modified_time() {
+        let temp = TemporaryDirectory::new();
+        let root = temp.path();
+        let dir = root.join("sub");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        fs::write(&file, b"12345").unwrap();
+
+        let source = DirectorySource::new(root);
+        let mut entries = Vec::new();
+        let mut issues = Vec::new();
+        source.collect_initial(&mut entries, &mut issues).unwrap();
+
+        let dir_entry = entries
+            .iter()
+            .find(|e| e.metadata.name == "sub")
+            .expect("directory entry present");
+        assert_eq!(dir_entry.metadata.size, None);
+        assert!(dir_entry.metadata.modified_unix_secs.is_some());
+
+        let file_entry = entries
+            .iter()
+            .find(|e| e.metadata.name == "payload.bin")
+            .expect("file entry present");
+        assert_eq!(file_entry.metadata.size, Some(5));
+        assert!(file_entry.metadata.modified_unix_secs.is_some());
     }
 }

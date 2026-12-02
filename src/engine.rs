@@ -15,7 +15,7 @@ use crate::{
     search::{IndexSource, JournalCheckpoint, SearchIndex, SearchResult, UpdateBatch},
 };
 
-pub const RESULT_LIMIT: usize = 200;
+pub const RESULT_LIMIT: usize = 1_000;
 pub const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 pub const SNAPSHOT_QUIET_DELAY: Duration = Duration::from_secs(15);
 pub const SNAPSHOT_MIN_SAVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -106,7 +106,14 @@ pub enum SortColumn {
 }
 
 impl SortColumn {
-    pub const ALL: [Self; 4] = [Self::Relevance, Self::Name, Self::Path, Self::Type];
+    pub const ALL: [Self; 6] = [
+        Self::Relevance,
+        Self::Name,
+        Self::Path,
+        Self::Type,
+        Self::Size,
+        Self::DateModified,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -268,6 +275,7 @@ pub fn spawn_search_worker_with_snapshot<N: WorkerNotifier>(
     snapshot_path: Option<PathBuf>,
 ) {
     let settings = load_runtime_settings();
+    let result_limit = settings.max_results.max(1);
     thread::spawn(move || match scope {
         #[cfg(windows)]
         IndexScope::LocalDrives => run_search_worker(
@@ -276,6 +284,7 @@ pub fn spawn_search_worker_with_snapshot<N: WorkerNotifier>(
             command_rx,
             notifier,
             snapshot_path,
+            result_limit,
         ),
         #[cfg(not(windows))]
         IndexScope::LocalDrives => run_search_worker(
@@ -284,6 +293,7 @@ pub fn spawn_search_worker_with_snapshot<N: WorkerNotifier>(
             command_rx,
             notifier,
             snapshot_path,
+            result_limit,
         ),
         #[cfg(windows)]
         IndexScope::Root(root) if is_volume_root(&root) => run_search_worker(
@@ -292,6 +302,7 @@ pub fn spawn_search_worker_with_snapshot<N: WorkerNotifier>(
             command_rx,
             notifier,
             snapshot_path,
+            result_limit,
         ),
         IndexScope::Root(root) => run_search_worker(
             build_directory_source(&IndexScope::Root(root), &settings),
@@ -299,6 +310,7 @@ pub fn spawn_search_worker_with_snapshot<N: WorkerNotifier>(
             command_rx,
             notifier,
             snapshot_path,
+            result_limit,
         ),
     });
 }
@@ -309,6 +321,7 @@ fn run_search_worker<S: IndexSource + Send + 'static, N: WorkerNotifier>(
     command_rx: mpsc::Receiver<WorkerCommand>,
     notifier: N,
     snapshot_path: Option<PathBuf>,
+    result_limit: usize,
 ) {
     let indexing_started = Instant::now();
     let mut loaded_from_cache = false;
@@ -351,7 +364,7 @@ fn run_search_worker<S: IndexSource + Send + 'static, N: WorkerNotifier>(
             indexed_items: index.len(),
             indexing_issues: index.indexing_issue_count(),
             indexing_duration: indexing_started.elapsed(),
-            initial_results: index.search_results("", RESULT_LIMIT),
+            initial_results: index.search_results("", result_limit),
         })
         .is_err()
     {
@@ -388,10 +401,11 @@ fn run_search_worker<S: IndexSource + Send + 'static, N: WorkerNotifier>(
         // Always prioritize answering user search queries before applying background index updates.
         if let Some(request) = pending_search
             && notifier
-                .notify(handle_command(
+                .notify(handle_command_with_limit(
                     &mut index,
                     &mut latest,
                     WorkerCommand::Search(request),
+                    result_limit,
                 ))
                 .is_err()
         {
@@ -400,10 +414,11 @@ fn run_search_worker<S: IndexSource + Send + 'static, N: WorkerNotifier>(
 
         if let Some(batch) = pending_updates {
             if notifier
-                .notify(handle_command(
+                .notify(handle_command_with_limit(
                     &mut index,
                     &mut latest,
                     WorkerCommand::ApplyUpdates(batch),
+                    result_limit,
                 ))
                 .is_err()
             {
@@ -426,10 +441,11 @@ fn run_search_worker<S: IndexSource + Send + 'static, N: WorkerNotifier>(
 
         for msg in pending_failures {
             if notifier
-                .notify(handle_command(
+                .notify(handle_command_with_limit(
                     &mut index,
                     &mut latest,
                     WorkerCommand::UpdateFailed(msg),
+                    result_limit,
                 ))
                 .is_err()
             {
@@ -446,16 +462,26 @@ fn run_search_worker<S: IndexSource + Send + 'static, N: WorkerNotifier>(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn handle_command(
     index: &mut SearchIndex,
     latest: &mut SearchRequest,
     command: WorkerCommand,
 ) -> WorkerResponse {
+    handle_command_with_limit(index, latest, command, RESULT_LIMIT)
+}
+
+pub(crate) fn handle_command_with_limit(
+    index: &mut SearchIndex,
+    latest: &mut SearchRequest,
+    command: WorkerCommand,
+    limit: usize,
+) -> WorkerResponse {
     match command {
         WorkerCommand::Search(request) => {
             let response = SearchResponse {
                 revision: request.revision,
-                results: index.search_results(&request.query, RESULT_LIMIT),
+                results: index.search_results(&request.query, limit),
             };
             *latest = request;
             WorkerResponse::SearchResults(response)
@@ -467,7 +493,7 @@ pub(crate) fn handle_command(
                 indexing_issues: index.indexing_issue_count(),
                 refreshed: SearchResponse {
                     revision: latest.revision,
-                    results: index.search_results(&latest.query, RESULT_LIMIT),
+                    results: index.search_results(&latest.query, limit),
                 },
             }
         }
@@ -565,6 +591,129 @@ pub fn split_result_path(path_str: &str) -> (String, String) {
     } else {
         (path_str.to_owned(), String::new())
     }
+}
+
+/// Formats an optional byte size into a compact human-readable string (`B`..`TB`).
+pub fn format_file_size(size: Option<u64>) -> String {
+    let Some(size) = size else {
+        return String::new();
+    };
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = size as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let unit_label = UNITS.get(unit).copied().unwrap_or("TB");
+    if unit == 0 || value.fract() == 0.0 {
+        format!("{value:.0} {unit_label}")
+    } else {
+        format!("{value:.1} {unit_label}")
+    }
+}
+
+/// Formats an optional Unix timestamp in local time, falling back to UTC if unavailable.
+pub fn format_modified_time(timestamp: Option<i64>) -> String {
+    let Some(timestamp) = timestamp else {
+        return String::new();
+    };
+    if let Some((year, month, day, hours, minutes, seconds)) = local_datetime_components(timestamp)
+    {
+        return format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}");
+    }
+    format_modified_time_utc(Some(timestamp))
+}
+
+/// Formats an optional Unix timestamp deterministically in UTC (`YYYY-MM-DD HH:MM:SS`).
+pub fn format_modified_time_utc(timestamp: Option<i64>) -> String {
+    let Some(timestamp) = timestamp else {
+        return String::new();
+    };
+    let days = timestamp.div_euclid(86_400);
+    let seconds = timestamp.rem_euclid(86_400);
+    let (year, month, day) = civil_date_from_days(days);
+    let hours = seconds / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let seconds = seconds % 60;
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn civil_date_from_days(days_since_unix_epoch: i64) -> (i64, i64, i64) {
+    let z = i128::from(days_since_unix_epoch) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year as i64, month as i64, day as i64)
+}
+
+#[cfg(unix)]
+fn local_datetime_components(timestamp: i64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let time_t = libc::time_t::try_from(timestamp).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: `time_t` and `tm` are valid stack allocations; `localtime_r` initializes `tm` on non-null return.
+    let result = unsafe { libc::localtime_r(&time_t, tm.as_mut_ptr()) };
+    if result.is_null() {
+        return None;
+    }
+    // SAFETY: `localtime_r` returned non-null, so `tm` is fully initialized.
+    let tm = unsafe { tm.assume_init() };
+    Some((
+        i64::from(tm.tm_year) + 1900,
+        u32::try_from(tm.tm_mon + 1).ok()?,
+        u32::try_from(tm.tm_mday).ok()?,
+        u32::try_from(tm.tm_hour).ok()?,
+        u32::try_from(tm.tm_min).ok()?,
+        u32::try_from(tm.tm_sec).ok()?,
+    ))
+}
+
+#[cfg(windows)]
+fn local_datetime_components(timestamp: i64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    // Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+    const UNIX_TO_FILETIME_SECS: i128 = 11_644_473_600;
+    let ticks = u64::try_from(
+        i128::from(timestamp)
+            .checked_add(UNIX_TO_FILETIME_SECS)?
+            .checked_mul(10_000_000)?,
+    )
+    .ok()?;
+    let filetime = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_system_time = SYSTEMTIME::default();
+    let mut local_system_time = SYSTEMTIME::default();
+    // SAFETY: Valid pointers to stack-allocated `FILETIME` and `SYSTEMTIME` structs.
+    unsafe {
+        FileTimeToSystemTime(&filetime, &mut utc_system_time).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc_system_time, &mut local_system_time).ok()?;
+    }
+    Some((
+        i64::from(local_system_time.wYear),
+        u32::from(local_system_time.wMonth),
+        u32::from(local_system_time.wDay),
+        u32::from(local_system_time.wHour),
+        u32::from(local_system_time.wMinute),
+        u32::from(local_system_time.wSecond),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_datetime_components(_timestamp: i64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    None
 }
 
 pub fn run_service(
@@ -707,7 +856,58 @@ pub fn run_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::SearchEntry;
     use std::sync::mpsc;
+
+    #[test]
+    fn honors_result_limit_above_200_and_caps_at_limit() {
+        let entries = (0..250)
+            .map(|index| {
+                let path = PathBuf::from(format!(r"C:\fixture\result-{index:03}.toml"));
+                SearchEntry::from_path(path.display().to_string(), path)
+            })
+            .collect();
+        let mut index = SearchIndex::from_persisted(entries, Vec::new());
+
+        let default_response = handle_command(
+            &mut index,
+            &mut SearchRequest::default(),
+            WorkerCommand::Search(SearchRequest {
+                revision: 1,
+                query: "result-".to_owned(),
+            }),
+        );
+        let WorkerResponse::SearchResults(default_response) = default_response else {
+            panic!("a search must be answered with search results");
+        };
+        assert_eq!(default_response.results.len(), 250);
+
+        let capped_response = handle_command_with_limit(
+            &mut index,
+            &mut SearchRequest::default(),
+            WorkerCommand::Search(SearchRequest {
+                revision: 2,
+                query: "result-".to_owned(),
+            }),
+            50,
+        );
+        let WorkerResponse::SearchResults(capped_response) = capped_response else {
+            panic!("a search must be answered with search results");
+        };
+        assert_eq!(capped_response.results.len(), 50);
+    }
+
+    #[test]
+    fn formats_sizes_and_utc_timestamps() {
+        assert_eq!(format_file_size(Some(0)), "0 B");
+        assert_eq!(format_file_size(Some(1536)), "1.5 KB");
+        assert_eq!(format_file_size(Some(2 * 1024 * 1024)), "2 MB");
+        assert_eq!(format_file_size(None), "");
+        assert_eq!(format_modified_time_utc(Some(0)), "1970-01-01 00:00:00");
+        assert_eq!(format_modified_time_utc(None), "");
+        assert_eq!(format_modified_time(None), "");
+        assert_eq!(format_modified_time(Some(0)).len(), 19);
+    }
 
     #[test]
     fn skips_stale_search_commands_in_worker() {

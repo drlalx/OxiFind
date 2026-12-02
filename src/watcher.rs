@@ -15,7 +15,10 @@ use std::{collections::VecDeque, io, path::Path};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
-    crawler::{compute_attributes, compute_file_id, normalize_excluded_patterns, should_skip_path},
+    crawler::{
+        compute_attributes, compute_file_id, compute_modified_unix_secs, compute_size,
+        normalize_excluded_patterns, should_skip_path,
+    },
     search::{EntryMetadata, IndexIssue, IndexUpdate, SearchEntry},
 };
 
@@ -74,6 +77,8 @@ fn build_search_entry(
 ) -> SearchEntry {
     let attributes = compute_attributes(&path, file_type, Some(metadata));
     let file_id = compute_file_id(Some(metadata));
+    let size = compute_size(file_type, Some(metadata));
+    let modified_unix_secs = compute_modified_unix_secs(Some(metadata));
     let display = path.display().to_string();
     let name = path
         .file_name()
@@ -92,6 +97,8 @@ fn build_search_entry(
             full_path: path,
             volume_identity: None,
             attributes,
+            size,
+            modified_unix_secs,
         },
     }
 }

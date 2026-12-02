@@ -116,18 +116,24 @@ fn selection_navigation_and_bounds() {
             path: "/path/one.rs".into(),
             path_resolved: true,
             attributes: 0,
+            size: None,
+            modified_unix_secs: None,
         },
         SearchResult {
             display: "two.rs".into(),
             path: "/path/two.rs".into(),
             path_resolved: true,
             attributes: 0,
+            size: None,
+            modified_unix_secs: None,
         },
         SearchResult {
             display: "three.rs".into(),
             path: "/path/three.rs".into(),
             path_resolved: true,
             attributes: 0,
+            size: None,
+            modified_unix_secs: None,
         },
     ];
     app.table_state.select(Some(0));
@@ -179,6 +185,8 @@ fn worker_responses_update_app_state() {
                 path: "/home/hello.txt".into(),
                 path_resolved: true,
                 attributes: 0,
+                size: None,
+                modified_unix_secs: None,
             }],
         })
         .unwrap();
@@ -200,6 +208,8 @@ fn worker_responses_update_app_state() {
                 path: "/src/matched.rs".into(),
                 path_resolved: true,
                 attributes: 0,
+                size: None,
+                modified_unix_secs: None,
             }],
         }))
         .unwrap();
@@ -264,10 +274,12 @@ fn renders_without_panic_on_test_backend() {
         path: "/dev/oxifind/test_file.rs".into(),
         path_resolved: true,
         attributes: 0x0000_0020,
+        size: Some(2048),
+        modified_unix_secs: Some(0),
     }];
     app.table_state.select(Some(0));
 
-    let backend = TestBackend::new(100, 30);
+    let backend = TestBackend::new(120, 30);
     let mut terminal = Terminal::new(backend).unwrap();
 
     terminal
@@ -286,6 +298,7 @@ fn renders_without_panic_on_test_backend() {
     assert!(rendered_text.contains("OxiFind"));
     assert!(rendered_text.contains("Search"));
     assert!(rendered_text.contains("test_file.rs"));
+    assert!(rendered_text.contains("2 KB"));
     assert!(rendered_text.contains("Results"));
 
     // Render with Help modal open
@@ -315,4 +328,24 @@ fn renders_without_panic_on_test_backend() {
             ui::render(frame, &mut app);
         })
         .expect("render scope picker succeeds");
+}
+
+#[test]
+fn alt_5_and_alt_6_toggle_size_and_modified_sort() {
+    use oxifind::engine::SortColumn;
+    let (tx, _rx_cmd) = mpsc::channel();
+    let (_tx_resp, rx) = mpsc::channel();
+    let mut app = TuiApp::with_channels(IndexScope::LocalDrives, tx, rx);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT));
+    assert_eq!(app.sort.column, SortColumn::Size);
+    assert!(!app.sort.descending);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT));
+    assert_eq!(app.sort.column, SortColumn::Size);
+    assert!(app.sort.descending);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT));
+    assert_eq!(app.sort.column, SortColumn::DateModified);
+    assert!(!app.sort.descending);
 }

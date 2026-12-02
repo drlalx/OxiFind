@@ -34,6 +34,8 @@ fn sample_entries() -> Vec<SearchEntry> {
                 full_path: PathBuf::from(r"C:\data\alpha.txt"),
                 volume_identity: Some("VOL_C".to_owned()),
                 attributes: 0x20, // Archive
+                size: None,
+                modified_unix_secs: None,
             },
         },
         SearchEntry {
@@ -47,6 +49,8 @@ fn sample_entries() -> Vec<SearchEntry> {
                 full_path: PathBuf::from(r"C:\data\docs\beta.pdf"),
                 volume_identity: Some("VOL_C".to_owned()),
                 attributes: 0x20,
+                size: None,
+                modified_unix_secs: None,
             },
         },
     ]

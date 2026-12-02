@@ -689,6 +689,8 @@ fn entry_for(record: &UsnRecord, volume_root: &Path) -> SearchEntry {
             full_path: PathBuf::from(&record.name),
             volume_identity: Some(volume_identity(volume_root)),
             attributes: record.attributes,
+            size: None,
+            modified_unix_secs: None,
         },
     }
 }
@@ -714,6 +716,8 @@ fn root_entry(volume_root: &Path, file_reference: u64, attributes: u32) -> Searc
             full_path: volume_root.to_path_buf(),
             volume_identity: Some(volume_identity(volume_root)),
             attributes,
+            size: None,
+            modified_unix_secs: None,
         },
     }
 }

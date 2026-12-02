@@ -7,7 +7,9 @@ use ratatui::{
 };
 
 use super::app::{FocusedWidget, TuiApp, TuiModal};
-use crate::engine::{SortColumn, describe_attributes, split_result_path};
+use crate::engine::{
+    SortColumn, describe_attributes, format_file_size, format_modified_time, split_result_path,
+};
 
 // UI Palette matching OxiDisc modern dark theme
 pub const COLOR_BG: Color = Color::Rgb(22, 29, 41);
@@ -225,20 +227,26 @@ fn render_table(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         .border_type(BorderType::Rounded)
         .title(title_line);
 
-    let header_cells = [SortColumn::Name, SortColumn::Path, SortColumn::Type]
-        .iter()
-        .map(|col| {
-            let label = app.sort.header_label(*col);
-            Cell::from(label).style(
-                Style::default()
-                    .fg(if app.sort.column == *col {
-                        COLOR_ACCENT
-                    } else {
-                        COLOR_TEXT
-                    })
-                    .add_modifier(Modifier::BOLD),
-            )
-        });
+    let header_cells = [
+        SortColumn::Name,
+        SortColumn::Path,
+        SortColumn::Size,
+        SortColumn::DateModified,
+        SortColumn::Type,
+    ]
+    .iter()
+    .map(|col| {
+        let label = app.sort.header_label(*col);
+        Cell::from(label).style(
+            Style::default()
+                .fg(if app.sort.column == *col {
+                    COLOR_ACCENT
+                } else {
+                    COLOR_TEXT
+                })
+                .add_modifier(Modifier::BOLD),
+        )
+    });
 
     let header_row = Row::new(header_cells)
         .style(Style::default().bg(COLOR_CARD))
@@ -252,6 +260,8 @@ fn render_table(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         .iter()
         .map(|res| {
             let (name, folder) = split_result_path(&res.path);
+            let size = format_file_size(res.size);
+            let modified = format_modified_time(res.modified_unix_secs);
             let kind = describe_attributes(res.attributes);
 
             // Highlight matches in filename
@@ -286,14 +296,18 @@ fn render_table(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
             Row::new(vec![
                 Cell::from(name_span),
                 Cell::from(Span::styled(folder, Style::default().fg(COLOR_MUTED))),
+                Cell::from(Span::styled(size, Style::default().fg(COLOR_MUTED))),
+                Cell::from(Span::styled(modified, Style::default().fg(COLOR_MUTED))),
                 Cell::from(Span::styled(kind, Style::default().fg(COLOR_DIM))),
             ])
         })
         .collect();
 
     let widths = [
-        Constraint::Percentage(35),
-        Constraint::Percentage(50),
+        Constraint::Percentage(24),
+        Constraint::Percentage(36),
+        Constraint::Length(10),
+        Constraint::Length(19),
         Constraint::Percentage(15),
     ];
 
@@ -353,7 +367,7 @@ fn render_footer(frame: &mut Frame, _app: &TuiApp, area: Rect) {
         Span::raw(" Help  "),
         Span::styled("<F2>", Style::default().fg(COLOR_ACCENT)),
         Span::raw(" Scope  "),
-        Span::styled("<Alt+1..4>", Style::default().fg(COLOR_ACCENT)),
+        Span::styled("<Alt+1..6>", Style::default().fg(COLOR_ACCENT)),
         Span::raw(" Sort  "),
         Span::styled("<Ctrl+Q>", Style::default().fg(COLOR_ACCENT)),
         Span::raw(" Quit"),
@@ -412,7 +426,9 @@ fn render_modal(frame: &mut Frame, modal: &TuiModal, area: Rect) {
                 Line::from("  Alt+w              Toggle Whole Word"),
                 Line::from("  Alt+p              Toggle Match Path"),
                 Line::from("  Alt+r              Toggle Regular Expression"),
-                Line::from("  Alt+1 .. Alt+4     Sort by Relevance, Name, Path, Type"),
+                Line::from(
+                    "  Alt+1 .. Alt+6     Sort by Relevance, Name, Path, Type, Size, Date Modified",
+                ),
             ];
 
             let paragraph = Paragraph::new(help_text).block(block);

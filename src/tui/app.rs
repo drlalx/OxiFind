@@ -370,6 +370,8 @@ impl TuiApp {
                 KeyCode::Char('2') => self.toggle_sort(SortColumn::Name),
                 KeyCode::Char('3') => self.toggle_sort(SortColumn::Path),
                 KeyCode::Char('4') => self.toggle_sort(SortColumn::Type),
+                KeyCode::Char('5') => self.toggle_sort(SortColumn::Size),
+                KeyCode::Char('6') => self.toggle_sort(SortColumn::DateModified),
                 KeyCode::Char('c') => {
                     self.options.match_case = !self.options.match_case;
                     self.trigger_search();

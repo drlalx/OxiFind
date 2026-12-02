@@ -1,10 +1,9 @@
-#[cfg(test)]
-use std::path::Path;
 use std::{
+    collections::HashMap,
     error::Error,
     ffi::OsString,
-    fmt, io,
-    path::PathBuf,
+    fmt, fs, io,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -18,10 +17,10 @@ use crate::engine::{SearchResponse, handle_command, poll_updates};
 use crate::{
     engine::{
         ResultSort, SearchRequest, SortColumn, WorkerCommand, WorkerNotifier, WorkerResponse,
-        effective_query, spawn_search_worker,
+        effective_query, format_file_size, format_modified_time, spawn_search_worker,
     },
     platform::{self, OpenAction, open_path},
-    search::SearchResult,
+    search::{SearchResult, metadata_modified_unix_secs},
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
@@ -40,33 +39,66 @@ const SEARCH_SYNTAX: [(&str, &str); 7] = [
     ("path:text", "Full path contains text"),
     ("\"a b\"", "Quotes keep spaces inside a term"),
     (
-        "sort:name|path|type|relevance",
+        "sort:name|path|type|size|dm|relevance",
         "Orders results; a leading - reverses the order",
     ),
 ];
 
-/// One result as shown in the table: file name, containing folder, and type.
+/// One result as shown in the table: file name, containing folder, size, modified time, and type.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ResultRow {
     name: String,
     folder: String,
     kind: String,
+    size: String,
+    modified: String,
     is_folder: bool,
     path: String,
     path_resolved: bool,
+    metadata_loaded: bool,
 }
 
 impl ResultRow {
     fn from_result(result: SearchResult) -> Self {
         let (name, folder) = split_result_path(&result.path);
+        let is_folder = result.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         Self {
             name,
             folder,
             kind: describe_attributes(result.attributes),
-            is_folder: result.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            size: format_file_size(result.size),
+            modified: format_modified_time(result.modified_unix_secs),
+            is_folder,
             path: result.path,
             path_resolved: result.path_resolved,
+            metadata_loaded: result.modified_unix_secs.is_some()
+                && (is_folder || result.size.is_some()),
         }
+    }
+
+    fn load_metadata(&mut self) {
+        if self.metadata_loaded {
+            return;
+        }
+        self.metadata_loaded = true;
+        if !self.path_resolved {
+            return;
+        }
+
+        let metadata = match fs::metadata(Path::new(&self.path)) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                self.size = "Unavailable".to_owned();
+                self.modified = "Unavailable".to_owned();
+                return;
+            }
+        };
+        self.size = if metadata.is_dir() {
+            String::new()
+        } else {
+            format_file_size(Some(metadata.len()))
+        };
+        self.modified = format_modified_time(metadata_modified_unix_secs(&metadata));
     }
 
     fn action_path(&self) -> io::Result<PathBuf> {
@@ -326,12 +358,12 @@ impl SearchApp {
                 );
                 // Queries typed during indexing are answered right after this response.
                 if self.latest_revision == 0 {
-                    self.set_rows(initial_results);
+                    self.set_rows(initial_results, false);
                 }
             }
             WorkerResponse::SearchResults(response) => {
                 if response.revision == self.latest_revision {
-                    self.set_rows(response.results);
+                    self.set_rows(response.results, true);
                 }
             }
             WorkerResponse::IndexingFailed(error) => {
@@ -347,7 +379,7 @@ impl SearchApp {
             } => {
                 // A newer query's own response will follow, already based on this snapshot.
                 if refreshed.revision == self.latest_revision {
-                    self.set_rows(refreshed.results);
+                    self.set_rows(refreshed.results, false);
                 }
                 self.index_status = format_update_status(indexed_items, indexing_issues);
             }
@@ -356,12 +388,34 @@ impl SearchApp {
     }
 
     /// Replaces the rows and keeps the selection on the same path when it is still listed.
-    fn set_rows(&mut self, results: Vec<SearchResult>) {
+    fn set_rows(&mut self, results: Vec<SearchResult>, preserve_cached_metadata: bool) {
         let selected_path = self
             .selected
             .and_then(|index| self.rows.get(index))
             .map(|row| row.path.clone());
-        self.rows = results.into_iter().map(ResultRow::from_result).collect();
+        let cached_metadata: HashMap<String, (String, String)> = if preserve_cached_metadata {
+            self.rows
+                .iter()
+                .filter(|row| row.metadata_loaded)
+                .map(|row| (row.path.clone(), (row.size.clone(), row.modified.clone())))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        self.rows = results
+            .into_iter()
+            .map(|result| {
+                let mut row = ResultRow::from_result(result);
+                if !row.metadata_loaded
+                    && let Some((size, modified)) = cached_metadata.get(&row.path)
+                {
+                    row.size.clone_from(size);
+                    row.modified.clone_from(modified);
+                    row.metadata_loaded = true;
+                }
+                row
+            })
+            .collect();
         self.selected =
             selected_path.and_then(|path| self.rows.iter().position(|row| row.path == path));
     }
@@ -688,11 +742,19 @@ impl SearchApp {
             .resizable(true)
             .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(300.0).at_least(120.0).clip(true))
-            .column(Column::initial(520.0).at_least(160.0).clip(true))
-            .column(Column::remainder().at_least(80.0).clip(true))
+            .column(Column::initial(280.0).at_least(140.0).clip(true))
+            .column(Column::initial(420.0).at_least(180.0).clip(true))
+            .column(Column::initial(90.0).at_least(70.0).clip(true))
+            .column(Column::initial(170.0).at_least(150.0).clip(true))
+            .column(Column::remainder().at_least(90.0).clip(true))
             .header(row_height + 4.0, |mut header| {
-                for column in [SortColumn::Name, SortColumn::Path, SortColumn::Type] {
+                for column in [
+                    SortColumn::Name,
+                    SortColumn::Path,
+                    SortColumn::Size,
+                    SortColumn::DateModified,
+                    SortColumn::Type,
+                ] {
                     header.col(|ui| {
                         let active = self.sort.column == column;
                         if ui
@@ -707,21 +769,23 @@ impl SearchApp {
             .body(|body| {
                 body.rows(row_height, self.rows.len(), |mut row| {
                     let index = row.index();
-                    let Some(result) = self.rows.get(index) else {
+                    let Some(result) = self.rows.get_mut(index) else {
                         return;
                     };
+                    result.load_metadata();
                     row.set_selected(selected == Some(index));
                     row.col(|ui| {
-                        let icon = if result.is_folder {
-                            "\u{1F5C0}"
-                        } else {
-                            "\u{1F5CB}"
-                        };
-                        ui.weak(icon);
+                        draw_file_icon(ui, &result.name, result.is_folder);
                         ui.label(&result.name);
                     });
                     row.col(|ui| {
                         ui.label(&result.folder);
+                    });
+                    row.col(|ui| {
+                        ui.label(&result.size);
+                    });
+                    row.col(|ui| {
+                        ui.label(&result.modified);
                     });
                     row.col(|ui| {
                         ui.weak(&result.kind);
@@ -846,6 +910,54 @@ impl SearchApp {
                 ui.label("Ultra-fast multiplatform file search for Windows, Linux, and macOS.");
                 ui.label(format!("Index scope: {}", self.scope));
             });
+    }
+}
+
+fn draw_file_icon(ui: &mut egui::Ui, name: &str, is_folder: bool) {
+    let (response, painter) = ui.allocate_painter(egui::vec2(17.0, 17.0), egui::Sense::empty());
+    let rect = response.rect.shrink(2.0);
+    let color = file_icon_color(name, is_folder);
+    if is_folder {
+        let tab = egui::Rect::from_min_size(
+            rect.min + egui::vec2(1.0, 1.0),
+            egui::vec2(rect.width() * 0.48, 4.0),
+        );
+        painter.rect_filled(tab, 2.0, color);
+        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 2.0, color);
+    } else {
+        painter.rect_filled(rect, 2.0, ui.visuals().text_color().gamma_multiply(0.12));
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + egui::vec2(1.0, 1.0),
+                egui::vec2(3.0, rect.height() - 2.0),
+            ),
+            1.0,
+            color,
+        );
+    }
+}
+
+fn file_icon_color(name: &str, is_folder: bool) -> egui::Color32 {
+    if is_folder {
+        return egui::Color32::from_rgb(224, 171, 48);
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("jpg" | "jpeg" | "png" | "gif" | "bmp" | "svg") => {
+            egui::Color32::from_rgb(66, 153, 225)
+        }
+        Some("zip" | "7z" | "rar" | "tar" | "gz") => egui::Color32::from_rgb(214, 158, 46),
+        Some("pdf") => egui::Color32::from_rgb(211, 70, 70),
+        Some("rs" | "c" | "cpp" | "h" | "hpp" | "js" | "ts" | "py" | "go" | "toml") => {
+            egui::Color32::from_rgb(72, 166, 116)
+        }
+        Some("doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md") => {
+            egui::Color32::from_rgb(76, 126, 191)
+        }
+        _ => egui::Color32::from_rgb(128, 140, 153),
     }
 }
 
@@ -996,9 +1108,10 @@ mod tests {
     use super::{
         IndexScope, ResultRow, ResultSort, RowAction, SearchApp, SearchRequest, SearchResponse,
         SortColumn, WorkerCommand, WorkerResponse, describe_attributes, effective_query,
-        format_index_status, format_indexing_status, format_update_status, handle_command,
-        is_volume_root, poll_updates,
+        file_icon_color, format_file_size, format_index_status, format_indexing_status,
+        format_update_status, handle_command, is_volume_root, poll_updates,
     };
+    use crate::engine::format_modified_time_utc;
 
     fn displays(results: &[SearchResult]) -> Vec<&str> {
         results
@@ -1024,6 +1137,8 @@ mod tests {
             path: r"C:\root\nested\a.txt".to_owned(),
             path_resolved: true,
             attributes: 0x0000_0001,
+            size: None,
+            modified_unix_secs: None,
         });
 
         assert_eq!(
@@ -1032,9 +1147,12 @@ mod tests {
                 name: "a.txt".to_owned(),
                 folder: r"C:\root\nested".to_owned(),
                 kind: "File, read-only".to_owned(),
+                size: String::new(),
+                modified: String::new(),
                 is_folder: false,
                 path: r"C:\root\nested\a.txt".to_owned(),
                 path_resolved: true,
+                metadata_loaded: false,
             }
         );
     }
@@ -1046,11 +1164,98 @@ mod tests {
             path: r"C:\".to_owned(),
             path_resolved: true,
             attributes: 0x0000_0010,
+            size: None,
+            modified_unix_secs: None,
         });
 
         assert_eq!(row.name, r"C:\");
         assert_eq!(row.folder, "");
         assert!(row.is_folder);
+    }
+
+    #[test]
+    fn formats_file_size_and_modified_time_for_result_rows() {
+        assert_eq!(format_file_size(Some(0)), "0 B");
+        assert_eq!(format_file_size(Some(1536)), "1.5 KB");
+        assert_eq!(format_file_size(Some(2 * 1024 * 1024)), "2 MB");
+        assert_eq!(format_file_size(None), "");
+        assert_eq!(format_modified_time_utc(Some(0)), "1970-01-01 00:00:00");
+        assert_eq!(format_modified_time_utc(None), "");
+
+        let row = ResultRow::from_result(SearchResult {
+            display: "a.txt".to_owned(),
+            path: r"C:\root\a.txt".to_owned(),
+            path_resolved: true,
+            attributes: 0,
+            size: Some(1536),
+            modified_unix_secs: Some(0),
+        });
+
+        assert_eq!(row.size, "1.5 KB");
+        assert_eq!(row.modified.len(), 19);
+        assert!(row.metadata_loaded);
+    }
+
+    #[test]
+    fn load_metadata_populates_size_and_modified_time_and_handles_missing_files() {
+        let dir = std::env::temp_dir().join(format!("oxifind-app-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.rs");
+        std::fs::write(&file, b"hello world").unwrap();
+
+        let mut file_row = ResultRow::from_result(SearchResult {
+            display: "sample.rs".to_owned(),
+            path: file.display().to_string(),
+            path_resolved: true,
+            attributes: 0,
+            size: None,
+            modified_unix_secs: None,
+        });
+        assert!(!file_row.metadata_loaded);
+        file_row.load_metadata();
+        assert!(file_row.metadata_loaded);
+        assert_eq!(file_row.size, "11 B");
+        assert_eq!(file_row.modified.len(), 19);
+
+        let mut dir_row = ResultRow::from_result(SearchResult {
+            display: dir.display().to_string(),
+            path: dir.display().to_string(),
+            path_resolved: true,
+            attributes: super::FILE_ATTRIBUTE_DIRECTORY,
+            size: None,
+            modified_unix_secs: None,
+        });
+        dir_row.load_metadata();
+        assert!(dir_row.metadata_loaded);
+        assert_eq!(dir_row.size, "");
+        assert_eq!(dir_row.modified.len(), 19);
+
+        let mut missing_row = ResultRow::from_result(SearchResult {
+            display: "missing.txt".to_owned(),
+            path: dir.join("missing.txt").display().to_string(),
+            path_resolved: true,
+            attributes: 0,
+            size: None,
+            modified_unix_secs: None,
+        });
+        missing_row.load_metadata();
+        assert_eq!(missing_row.size, "Unavailable");
+        assert_eq!(missing_row.modified, "Unavailable");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assigns_distinct_icon_colors_by_extension_and_folder() {
+        assert_ne!(
+            file_icon_color("docs", true),
+            file_icon_color("main.rs", false)
+        );
+        assert_ne!(
+            file_icon_color("report.pdf", false),
+            file_icon_color("photo.png", false)
+        );
     }
 
     #[test]
@@ -1100,6 +1305,8 @@ mod tests {
             path: path.to_owned(),
             path_resolved: true,
             attributes: 0,
+            size: None,
+            modified_unix_secs: None,
         }
     }
 
@@ -1221,6 +1428,8 @@ mod tests {
                 full_path: name.into(),
                 volume_identity: Some(r"C:\".to_owned()),
                 attributes: 0,
+                size: None,
+                modified_unix_secs: None,
             },
         }
     }

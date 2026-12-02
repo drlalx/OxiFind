@@ -4,9 +4,26 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const MAX_FILESYSTEM_SORT_LOOKUPS: usize = 2_000;
+
+/// Converts a `SystemTime` into signed Unix epoch seconds.
+pub fn system_time_to_unix_secs(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => i64::try_from(error.duration().as_secs())
+            .ok()
+            .and_then(i64::checked_neg),
+    }
+}
+
+/// Extracts the last-modified timestamp in Unix seconds from filesystem metadata.
+pub fn metadata_modified_unix_secs(metadata: &fs::Metadata) -> Option<i64> {
+    metadata.modified().ok().and_then(system_time_to_unix_secs)
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SearchEntry {
@@ -51,6 +68,10 @@ pub struct EntryMetadata {
     pub full_path: PathBuf,
     pub volume_identity: Option<String>,
     pub attributes: u32,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modified_unix_secs: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,6 +88,7 @@ pub struct JournalCheckpoint {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum IndexUpdate {
     Upsert(SearchEntry),
     Remove {
@@ -197,6 +219,8 @@ struct SearchData {
     name_lower: String,
     path_lower: String,
     is_dir: bool,
+    size: Option<u64>,
+    modified_unix_secs: Option<i64>,
 }
 
 fn build_search_data(entries: &[SearchEntry]) -> Vec<SearchData> {
@@ -206,6 +230,8 @@ fn build_search_data(entries: &[SearchEntry]) -> Vec<SearchData> {
             name_lower: entry.metadata.name.to_lowercase(),
             path_lower: entry.path.to_lowercase(),
             is_dir: is_directory(entry),
+            size: entry.metadata.size,
+            modified_unix_secs: entry.metadata.modified_unix_secs,
         })
         .collect()
 }
@@ -387,6 +413,8 @@ impl SearchIndex {
                         name_lower: entry.metadata.name.to_lowercase(),
                         path_lower: entry.path.to_lowercase(),
                         is_dir: is_directory(&entry),
+                        size: entry.metadata.size,
+                        modified_unix_secs: entry.metadata.modified_unix_secs,
                     };
 
                     // Remove any existing version of this entry (by file_id or exact path).
@@ -570,12 +598,12 @@ impl SearchIndex {
             .collect()
     }
 
-    /// Returns up to `limit` entries matching every term of `query`, with their full paths and attributes.
+    /// Returns up to `limit` entries matching every term of `query`, with their display metadata.
     ///
     /// Terms are separated by whitespace outside double quotes. `^text` matches file names
     /// starting with `text`, `=text` matches whole file names, `path:text` matches only the
     /// full path, and any other term matches the file name or the path. Matching ignores case.
-    /// `sort:relevance|name|path|type`, optionally with a leading `-` to reverse it, orders the
+    /// `sort:relevance|name|path|type|size|dm`, optionally with a leading `-` to reverse it, orders the
     /// results; ties fall back to relevance and then to the display order.
     pub fn search_results(&self, query: &str, limit: usize) -> Vec<SearchResult> {
         self.matching_entries(query, limit)
@@ -585,6 +613,8 @@ impl SearchIndex {
                 path: entry.path.clone(),
                 path_resolved: entry.path_resolved,
                 attributes: entry.metadata.attributes,
+                size: entry.metadata.size,
+                modified_unix_secs: entry.metadata.modified_unix_secs,
             })
             .collect()
     }
@@ -641,56 +671,88 @@ impl SearchIndex {
                 .collect()
         };
 
+        let filesystem_sort_metadata = self.collect_sort_metadata(&matches, sort.key);
+
         let compare_matches =
             |&(left_score, left_idx): &(u32, usize), &(right_score, right_idx): &(u32, usize)| {
                 let primary = match sort.key {
-                    SortKey::Relevance => left_score.cmp(&right_score),
-                    SortKey::Name => match (
-                        self.search_data.get(left_idx),
-                        self.search_data.get(right_idx),
-                    ) {
-                        (Some(left_data), Some(right_data)) => left_data
-                            .name_lower
-                            .cmp(&right_data.name_lower)
-                            .then_with(|| {
-                                match (self.entries.get(left_idx), self.entries.get(right_idx)) {
-                                    (Some(left), Some(right)) => {
-                                        left.metadata.name.cmp(&right.metadata.name)
+                    SortKey::Relevance => {
+                        order_with_direction(left_score.cmp(&right_score), sort.descending)
+                    }
+                    SortKey::Name => order_with_direction(
+                        match (
+                            self.search_data.get(left_idx),
+                            self.search_data.get(right_idx),
+                        ) {
+                            (Some(left_data), Some(right_data)) => left_data
+                                .name_lower
+                                .cmp(&right_data.name_lower)
+                                .then_with(|| {
+                                    match (self.entries.get(left_idx), self.entries.get(right_idx))
+                                    {
+                                        (Some(left), Some(right)) => {
+                                            left.metadata.name.cmp(&right.metadata.name)
+                                        }
+                                        _ => Ordering::Equal,
                                     }
-                                    _ => Ordering::Equal,
-                                }
-                            }),
-                        _ => Ordering::Equal,
-                    },
-                    SortKey::Path => match (
-                        self.search_data.get(left_idx),
-                        self.search_data.get(right_idx),
-                    ) {
-                        (Some(left_data), Some(right_data)) => left_data
-                            .path_lower
-                            .cmp(&right_data.path_lower)
-                            .then_with(|| {
-                                match (self.entries.get(left_idx), self.entries.get(right_idx)) {
-                                    (Some(left), Some(right)) => left.path.cmp(&right.path),
-                                    _ => Ordering::Equal,
-                                }
-                            }),
-                        _ => Ordering::Equal,
-                    },
-                    SortKey::Type => match (
-                        self.search_data.get(left_idx),
-                        self.search_data.get(right_idx),
-                    ) {
-                        (Some(left_data), Some(right_data)) => {
-                            right_data.is_dir.cmp(&left_data.is_dir)
-                        }
-                        _ => Ordering::Equal,
-                    },
-                };
-                let primary = if sort.descending {
-                    primary.reverse()
-                } else {
-                    primary
+                                }),
+                            _ => Ordering::Equal,
+                        },
+                        sort.descending,
+                    ),
+                    SortKey::Path => order_with_direction(
+                        match (
+                            self.search_data.get(left_idx),
+                            self.search_data.get(right_idx),
+                        ) {
+                            (Some(left_data), Some(right_data)) => left_data
+                                .path_lower
+                                .cmp(&right_data.path_lower)
+                                .then_with(|| {
+                                    match (self.entries.get(left_idx), self.entries.get(right_idx))
+                                    {
+                                        (Some(left), Some(right)) => left.path.cmp(&right.path),
+                                        _ => Ordering::Equal,
+                                    }
+                                }),
+                            _ => Ordering::Equal,
+                        },
+                        sort.descending,
+                    ),
+                    SortKey::Type => order_with_direction(
+                        match (
+                            self.search_data.get(left_idx),
+                            self.search_data.get(right_idx),
+                        ) {
+                            (Some(left_data), Some(right_data)) => {
+                                right_data.is_dir.cmp(&left_data.is_dir)
+                            }
+                            _ => Ordering::Equal,
+                        },
+                        sort.descending,
+                    ),
+                    SortKey::Size => compare_optional_sort(
+                        self.search_data
+                            .get(left_idx)
+                            .and_then(|data| data.size)
+                            .or_else(|| filesystem_sort_metadata.get(&left_idx).and_then(|m| m.0)),
+                        self.search_data
+                            .get(right_idx)
+                            .and_then(|data| data.size)
+                            .or_else(|| filesystem_sort_metadata.get(&right_idx).and_then(|m| m.0)),
+                        sort.descending,
+                    ),
+                    SortKey::DateModified => compare_optional_sort(
+                        self.search_data
+                            .get(left_idx)
+                            .and_then(|data| data.modified_unix_secs)
+                            .or_else(|| filesystem_sort_metadata.get(&left_idx).and_then(|m| m.1)),
+                        self.search_data
+                            .get(right_idx)
+                            .and_then(|data| data.modified_unix_secs)
+                            .or_else(|| filesystem_sort_metadata.get(&right_idx).and_then(|m| m.1)),
+                        sort.descending,
+                    ),
                 };
                 primary
                     .then_with(|| left_score.cmp(&right_score))
@@ -719,6 +781,58 @@ impl SearchIndex {
             .filter_map(|(_, idx)| self.entries.get(idx))
             .collect()
     }
+
+    /// Reads filesystem metadata for matches missing indexed size/mtime (e.g. NTFS entries),
+    /// bounded by `MAX_FILESYSTEM_SORT_LOOKUPS` so wide queries never freeze the worker.
+    fn collect_sort_metadata(
+        &self,
+        matches: &[(u32, usize)],
+        sort_key: SortKey,
+    ) -> HashMap<usize, (Option<u64>, Option<i64>)> {
+        if !matches!(sort_key, SortKey::Size | SortKey::DateModified) {
+            return HashMap::new();
+        }
+
+        let candidates: Vec<usize> = matches
+            .iter()
+            .filter_map(|&(_, index)| {
+                let entry = self.entries.get(index)?;
+                if !entry.path_resolved {
+                    return None;
+                }
+                let needs_lookup = match sort_key {
+                    SortKey::Size => !is_directory(entry) && entry.metadata.size.is_none(),
+                    SortKey::DateModified => entry.metadata.modified_unix_secs.is_none(),
+                    _ => false,
+                };
+                needs_lookup.then_some(index)
+            })
+            .collect();
+
+        if candidates.is_empty() || candidates.len() > MAX_FILESYSTEM_SORT_LOOKUPS {
+            return HashMap::new();
+        }
+
+        candidates
+            .into_iter()
+            .filter_map(|index| {
+                let entry = self.entries.get(index)?;
+                Some((index, read_filesystem_sort_metadata(entry)))
+            })
+            .collect()
+    }
+}
+
+fn read_filesystem_sort_metadata(entry: &SearchEntry) -> (Option<u64>, Option<i64>) {
+    if !entry.path_resolved {
+        return (entry.metadata.size, entry.metadata.modified_unix_secs);
+    }
+    let Ok(metadata) = fs::metadata(&entry.path) else {
+        return (entry.metadata.size, entry.metadata.modified_unix_secs);
+    };
+    let size = (!metadata.is_dir()).then_some(metadata.len());
+    let modified_unix_secs = metadata_modified_unix_secs(&metadata);
+    (size, modified_unix_secs)
 }
 
 /// A matched entry as presented to users: its display text, full path, and file attributes.
@@ -728,6 +842,8 @@ pub struct SearchResult {
     pub path: String,
     pub path_resolved: bool,
     pub attributes: u32,
+    pub size: Option<u64>,
+    pub modified_unix_secs: Option<i64>,
 }
 
 fn upsert_slot(
@@ -819,6 +935,8 @@ enum SortKey {
     Name,
     Path,
     Type,
+    Size,
+    DateModified,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -871,6 +989,8 @@ fn parse_query(query: &str) -> Query {
                 "name" => Some(SortKey::Name),
                 "path" => Some(SortKey::Path),
                 "type" => Some(SortKey::Type),
+                "size" => Some(SortKey::Size),
+                "dm" | "date-modified" => Some(SortKey::DateModified),
                 _ => None,
             };
             match key {
@@ -900,6 +1020,24 @@ fn parse_query(query: &str) -> Query {
     }
 
     parsed
+}
+
+fn order_with_direction(ordering: Ordering, descending: bool) -> Ordering {
+    if descending {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
+/// Orders optional values while always keeping `None` after present values, even when descending.
+fn compare_optional_sort<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => order_with_direction(left.cmp(&right), descending),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 /// Splits on whitespace outside double quotes; the quotes stay in the returned terms.
@@ -1913,8 +2051,80 @@ mod tests {
     }
 
     #[test]
+    fn sorts_results_by_size_and_modified_time_keeping_missing_last() {
+        let mut small = entry("small.txt", r"C:\small.txt");
+        small.metadata.size = Some(1);
+        small.metadata.modified_unix_secs = Some(200);
+        let mut medium = entry("medium.txt", r"C:\medium.txt");
+        medium.metadata.size = Some(10);
+        medium.metadata.modified_unix_secs = Some(100);
+        let mut large = entry("large.txt", r"C:\large.txt");
+        large.metadata.size = Some(100);
+        large.metadata.modified_unix_secs = Some(300);
+        let folder = directory("folder", r"C:\folder");
+        let index = index(vec![medium.clone(), folder, large, small]);
+
+        assert_eq!(
+            index.search("sort:size", 10),
+            vec!["small.txt", "medium.txt", "large.txt", "folder"]
+        );
+        assert_eq!(
+            index.search("sort:-size", 10),
+            vec!["large.txt", "medium.txt", "small.txt", "folder"]
+        );
+        assert_eq!(
+            index.search("sort:-dm", 10),
+            vec!["large.txt", "small.txt", "medium.txt", "folder"]
+        );
+    }
+
+    #[test]
+    fn reads_filesystem_metadata_for_bounded_sort_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("oxifind-search-sort-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiny_path = dir.join("tiny.txt");
+        let bigger_path = dir.join("bigger.txt");
+        std::fs::write(&tiny_path, b"a").unwrap();
+        std::fs::write(&bigger_path, b"abcdefghij").unwrap();
+
+        let tiny = SearchEntry::from_path("tiny.txt".to_owned(), tiny_path);
+        let bigger = SearchEntry::from_path("bigger.txt".to_owned(), bigger_path);
+        let index = index(vec![bigger, tiny]);
+
+        assert_eq!(
+            index.search("sort:size", 10),
+            vec!["tiny.txt", "bigger.txt"]
+        );
+        assert_eq!(
+            index.search("sort:-size", 10),
+            vec!["bigger.txt", "tiny.txt"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_filesystem_metadata_fallback_above_lookup_cap() {
+        let count = super::MAX_FILESYSTEM_SORT_LOOKUPS + 5;
+        let entries: Vec<SearchEntry> = (0..count)
+            .rev()
+            .map(|i| {
+                let name = format!("item-{i:04}.txt");
+                entry(&name, &format!(r"C:\nonexistent\{name}"))
+            })
+            .collect();
+        let index = index(entries);
+        // Should fall back to name/relevance tie-breaking without attempting disk stats.
+        let results = index.search("sort:size", 5);
+        assert_eq!(results.len(), 5);
+        assert_eq!(results[0], "item-0000.txt");
+    }
+
+    #[test]
     fn treats_unknown_sort_keys_as_search_text() {
-        assert!(sort_fixture().search("sort:size", 10).is_empty());
+        assert!(sort_fixture().search("sort:owner", 10).is_empty());
         assert_eq!(sort_fixture().search("sort:", 10).len(), 3);
     }
 
@@ -1933,12 +2143,16 @@ mod tests {
                     path: r"C:\root\nested".to_owned(),
                     path_resolved: true,
                     attributes: 0x0000_0010,
+                    size: None,
+                    modified_unix_secs: None,
                 },
                 SearchResult {
                     display: r"nested\a.txt".to_owned(),
                     path: r"C:\root\nested\a.txt".to_owned(),
                     path_resolved: true,
                     attributes: 0,
+                    size: None,
+                    modified_unix_secs: None,
                 },
             ],
         );
@@ -2035,6 +2249,8 @@ mod tests {
                 parent_id: None,
                 attributes: super::FILE_ATTRIBUTE_DIRECTORY,
                 volume_identity: Some(r"C:\".to_owned()),
+                size: None,
+                modified_unix_secs: None,
             },
         };
         let file_entry = SearchEntry {
@@ -2048,6 +2264,8 @@ mod tests {
                 parent_id: Some(10),
                 attributes: 0,
                 volume_identity: Some(r"C:\".to_owned()),
+                size: None,
+                modified_unix_secs: None,
             },
         };
         let mut index = index(vec![dir_entry, file_entry]);
@@ -2067,6 +2285,8 @@ mod tests {
                 parent_id: Some(10),
                 attributes: 0,
                 volume_identity: Some(r"C:\".to_owned()),
+                size: None,
+                modified_unix_secs: None,
             },
         };
         index.apply(UpdateBatch {

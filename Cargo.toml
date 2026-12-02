@@ -6,7 +6,6 @@ rust-version = "1.88"
 authors = ["Alexander Drichel"]
 description = "Fast cross-platform file search engine in Rust with egui GUI, Ratatui TUI, and background indexing daemon."
 readme = "README.md"
-homepage = "https://github.com/drlalx/OxiFind"
 repository = "https://github.com/drlalx/OxiFind"
 keywords = ["search", "files", "indexer", "ntfs", "egui"]
 categories = ["command-line-utilities", "filesystem"]
@@ -21,6 +20,7 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

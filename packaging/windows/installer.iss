@@ -1,10 +1,15 @@
 ; Inno Setup Script for OxiFind
-; Generates a signed, modern Windows Installer with Context Menu & PATH integration
+; Generates a modern Windows installer with context menu and PATH integration
 
 #define MyAppName "OxiFind"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+#ifndef MyAppExeSource
+  #define MyAppExeSource "..\..\target\release\oxifind.exe"
+#endif
 #define MyAppPublisher "OxiFind Project"
-#define MyAppURL "https://github.com/oxifind/oxifind"
+#define MyAppURL "https://github.com/drlalx/OxiFind"
 #define MyAppExeName "oxifind.exe"
 
 [Setup]
@@ -38,7 +43,7 @@ Name: "addtopath"; Description: "Add OxiFind to PATH environment variable"; Grou
 Name: "contextmenu"; Description: "Add 'Search with OxiFind' to folder context menu"; GroupDescription: "Explorer integration:"
 
 [Files]
-Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyAppExeSource}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -65,10 +70,10 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; Clean up local application data and snapshots on uninstallation if opted
-Type: files; Name: "{localappdata}\OxiFind\index.snapshot"
-Type: files; Name: "{localappdata}\OxiFind\settings.json"
-Type: dirifempty; Name: "{localappdata}\OxiFind"
+; Clean up persisted application data and snapshots on uninstallation (%APPDATA%\OxiFind)
+Type: files; Name: "{userappdata}\OxiFind\index.snapshot"
+Type: files; Name: "{userappdata}\OxiFind\settings.json"
+Type: dirifempty; Name: "{userappdata}\OxiFind"
 
 [Code]
 function NeedsAddPath(Param: string): boolean;

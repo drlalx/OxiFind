@@ -100,6 +100,69 @@ jobs:
           $hash = (Get-FileHash "$assetName.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $assetName.zip" | Out-File -Encoding ascii "$assetName.zip.sha256"
 
+      - name: Build Windows installer
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup installation failed with exit code $LASTEXITCODE"
+          }
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq "oxifind").version
+          if (-not $version) {
+            throw "Could not read the oxifind package version from cargo metadata"
+          }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler was not found at $iscc"
+          }
+          # Write the installer to the workspace root so the artifact keeps a flat layout.
+          & $iscc "packaging\windows\installer.iss" `
+            "/DMyAppVersion=$version" `
+            "/DMyAppExeSource=..\..\target\x86_64-pc-windows-msvc\release\oxifind.exe" `
+            "/O$((Get-Location).Path)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+          }
+          $installer = "OxiFind-$version-Setup.exe"
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          "$hash  $installer" | Out-File -Encoding ascii "$installer.sha256"
+
+      - name: Build Windows MSI
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $candle = if ($env:WIX) { Join-Path $env:WIX "bin\candle.exe" } else { "" }
+          if (-not $candle -or -not (Test-Path $candle)) {
+            # Fall back to the pinned WiX v3.14.1 binaries when the runner image lacks WiX.
+            $wixRoot = Join-Path $env:RUNNER_TEMP "wix314"
+            $zip = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+            Invoke-WebRequest "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $zip
+            $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash
+            if ($zipHash -ne "6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31") {
+              throw "wix314-binaries.zip has unexpected SHA256 hash: $zipHash"
+            }
+            Expand-Archive $zip -DestinationPath (Join-Path $wixRoot "bin") -Force
+            $env:WIX = $wixRoot
+          }
+          cargo install cargo-wix --locked --version 0.3.9
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo-wix installation failed with exit code $LASTEXITCODE"
+          }
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq "oxifind").version
+          if (-not $version) {
+            throw "Could not read the oxifind package version from cargo metadata"
+          }
+          $msi = "OxiFind-$version-x86_64.msi"
+          cargo wix --no-build --nocapture --target ${{ matrix.target }} --output $msi
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSI build failed with exit code $LASTEXITCODE"
+          }
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+          "$hash  $msi" | Out-File -Encoding ascii "$msi.sha256"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -109,6 +172,10 @@ jobs:
             oxifind-*.tar.gz.sha256
             oxifind-*.zip
             oxifind-*.zip.sha256
+            OxiFind-*-Setup.exe
+            OxiFind-*-Setup.exe.sha256
+            OxiFind-*.msi
+            OxiFind-*.msi.sha256
 
   release:
     name: Create GitHub Release
@@ -128,7 +195,7 @@ jobs:
 
       - name: Generate combined SHA256SUMS.txt
         working-directory: release-assets
-        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip *.exe *.msi > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -137,5 +204,7 @@ jobs:
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.msi
             release-assets/*.sha256
             release-assets/SHA256SUMS.txt

@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WiX Toolset v3 source for the per-machine OxiFind MSI package.
+  Build it with `cargo wix`, which supplies the Version and CargoTargetBinDir variables.
+-->
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+  <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?else ?>
+  <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?endif ?>
+
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name="OxiFind"
+      UpgradeCode="B8C34712-669C-4CF7-B151-A7EB0A47C58D"
+      Manufacturer="OxiFind Project"
+      Language="1033"
+      Codepage="1252"
+      Version="$(var.Version)">
+
+    <Package
+        InstallerVersion="500"
+        Compressed="yes"
+        InstallScope="perMachine"
+        Description="OxiFind file search"
+        Manufacturer="OxiFind Project"
+        Languages="1033"
+        SummaryCodepage="1252" />
+
+    <MajorUpgrade
+        Schedule="afterInstallInitialize"
+        DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="OxiFindIcon" SourceFile="resources\oxifind.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OxiFindIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/drlalx/OxiFind" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/drlalx/OxiFind" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="$(var.PlatformProgramFilesFolder)">
+        <Directory Id="APPLICATIONFOLDER" Name="OxiFind" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="APPLICATIONFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File
+            Id="OxiFindExe"
+            Name="oxifind.exe"
+            Source="$(var.CargoTargetBinDir)\oxifind.exe"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="ReadmeDocument" Guid="*">
+        <File Id="ReadmeFile" Name="README.md" Source="README.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="LicenseDocument" Guid="*">
+        <File Id="LicenseFile" Name="LICENSE" Source="LICENSE" KeyPath="yes" />
+      </Component>
+
+      <Component Id="PathEntry" Guid="EC42E2D3-BDC5-4D26-A8D9-C62C17EB9BDC" KeyPath="yes">
+        <Environment
+            Id="PATH"
+            Name="PATH"
+            Value="[APPLICATIONFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="yes" />
+      </Component>
+
+      <Component Id="ExplorerContextMenu" Guid="FCB38F9E-87D8-443E-B04A-CF2D551ED6B0">
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\OxiFind">
+          <RegistryValue Type="string" Value="Search with OxiFind" KeyPath="yes" />
+          <RegistryValue Name="Icon" Type="string" Value="&quot;[APPLICATIONFOLDER]oxifind.exe&quot;" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[APPLICATIONFOLDER]oxifind.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Drive\shell\OxiFind">
+          <RegistryValue Type="string" Value="Search with OxiFind" />
+          <RegistryValue Name="Icon" Type="string" Value="&quot;[APPLICATIONFOLDER]oxifind.exe&quot;" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[APPLICATIONFOLDER]oxifind.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="385DAC51-0059-4884-9EEA-F6C9729BAAEF">
+        <Shortcut
+            Id="StartMenuShortcut"
+            Name="OxiFind"
+            Description="Ultra-fast file search tool"
+            Target="[APPLICATIONFOLDER]oxifind.exe"
+            WorkingDirectory="APPLICATIONFOLDER"
+            Icon="OxiFindIcon" />
+        <!-- Windows Installer requires a per-user key path for Start menu shortcuts. -->
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\OxiFind"
+            Name="StartMenuShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature
+        Id="Application"
+        Title="OxiFind"
+        Description="Installs OxiFind, its Start menu shortcut, and documentation."
+        Level="1"
+        ConfigurableDirectory="APPLICATIONFOLDER"
+        AllowAdvertise="no"
+        Display="expand"
+        Absent="disallow">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="ReadmeDocument" />
+      <ComponentRef Id="LicenseDocument" />
+
+      <Feature
+          Id="Environment"
+          Title="PATH environment variable"
+          Description="Adds the installation folder to the system PATH."
+          Level="1"
+          AllowAdvertise="no"
+          Absent="allow">
+        <ComponentRef Id="PathEntry" />
+      </Feature>
+
+      <Feature
+          Id="ContextMenu"
+          Title="Explorer context menu"
+          Description="Adds 'Search with OxiFind' to the folder and drive context menus."
+          Level="1"
+          AllowAdvertise="no"
+          Absent="allow">
+        <ComponentRef Id="ExplorerContextMenu" />
+      </Feature>
+    </Feature>
+
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[APPLICATIONFOLDER]" After="CostFinalize" />
+
+    <UIRef Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="wix\License.rtf" />
+  </Product>
+</Wix>

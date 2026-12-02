@@ -4,6 +4,8 @@
 
 - `oxifind` accepts an optional `INDEX_ROOT` command-line argument, parsed
   into `app::IndexScope`.
+- The Cargo package manifest uses `repository` as the canonical project URL;
+  the redundant `homepage` field is omitted to satisfy Rust 1.100+ manifest lints.
 - Without `INDEX_ROOT` (`IndexScope::LocalDrives`), the worker indexes every
   local fixed drive (`ntfs::local_fixed_volumes`: `GetLogicalDrives` +
   `GetDriveTypeW == DRIVE_FIXED`) through `NtfsMultiVolumeSource`. This needs
@@ -16,10 +18,12 @@
 - Search entries and equally ranked results are ordered case-insensitively with
   deterministic display-name and path tie-breakers.
 - `SearchIndex::search_results` returns `SearchResult`s (display, full path,
-  path-resolution status, attributes) and is what the app uses; the test-only
+  path-resolution status, attributes, optional size, and modification time)
+  and is what the app uses; the test-only
   `search` returns just the displays. Both share `matching_entries`. The egui UI (`SearchApp`,
-  eframe 0.36 `App::logic`/`App::ui`) shows each result as a `ResultRow`
-  (name, containing folder, `describe_attributes` type, full path) in an
+  `App::logic`/`App::ui`) shows up to `settings.max_results` (1,000 by default)
+  as `ResultRow`s (painted file type icon, name, containing folder, size,
+  local modification time, and `describe_attributes` type) in a virtualized
   `egui_extras::TableBuilder`; double-click opens, the row context menu and
   the Edit/Search menus run `RowAction`s (open, reveal, copy name/path).
   Header clicks toggle a `ResultSort`, which `effective_query` prefixes as a
@@ -48,10 +52,14 @@
   requests when typing rapidly so the search worker always evaluates only the latest revision.
 - `parse_query` returns a `Query` with terms and a `SortOrder`. A `sort:`
   term (case-insensitive, before quotes) selects `SortKey::Relevance`,
-  `Name`, `Path`, or `Type` (directory attribute first), reversed by a
+  `Name`, `Path`, `Type` (directory attribute first), `Size`, or
+  `DateModified`, reversed by a
   leading `-`; the last valid one wins, an empty value is dropped, and an
   unknown key stays an ordinary contains term. Results sort by the key, then
-  score, then `compare_entries`; only a query without terms and with the
+  score, then `compare_entries` (keeping `None` size/mtime entries at the end
+  even when descending, and bounding filesystem fallback lookups to
+  `MAX_FILESYSTEM_SORT_LOOKUPS = 2_000` so wide NTFS queries stay responsive);
+  only a query without terms and with the
   default order takes the unsorted fast path.
 - Workspace indexing uses iterative directory traversal. Errors on child paths
   are retained as indexing issues without discarding successfully indexed
@@ -80,9 +88,11 @@
   applies one batch in order and adopts its checkpoints. `refresh` combines
   both.
 - `SearchEntry` now retains source-independent `EntryMetadata`: optional file
-  and parent identifiers, name, full path, optional volume identity, and file
-  attributes. The workspace source supplies name, full path, and the
-  directory attribute for directories.
+  and parent identifiers, name, full path, optional volume identity, file
+  attributes, file size, and Unix modification time. Workspace crawling and
+  live watcher events capture size and modification time; missing NTFS values
+  are loaded lazily once for visible GUI rows (preserved across search
+  re-filtering) and via bounded fallback (`<= 2_000` lookups) when sorting.
 - `IndexSource` separates `collect_initial` from `collect_updates`. Sources
   without change tracking report `Unsupported`; `IndexUpdate` represents
   upserts and removals by volume identity and file identifier.
@@ -223,4 +233,10 @@
     - Captures file attributes across platforms (Directory, ReparsePoint/Symlink, ReadOnly, Hidden dotfiles).
     - Immune to symlink recursion loops and gracefully captures `EACCES` permission denied errors as recoverable `IndexIssue`s.
     - Wired into `src/app.rs` for `IndexScope::LocalDrives` and `IndexScope::Root` across Windows, Linux, and macOS.
+  - Windows installer & MSI packaging:
+    - Tagged GitHub releases compile `packaging/windows/installer.iss` with Inno
+      Setup (`MyAppVersion`, `MyAppExeSource`, cleanup of `{userappdata}\OxiFind`),
+      and build a per-machine MSI from `wix/main.wxs` with WiX Toolset v3.14.1
+      and `cargo-wix` 0.3.9 (`Application`, `Environment`, `ContextMenu` features).
+  - TUI (`src/tui/`) also supports `Size` and `Date Modified` columns (`Alt+5` / `Alt+6`).
 

@@ -32,8 +32,8 @@ experience built in Rust with strict quality standards.
 - Real-time live filesystem event monitoring across platforms: Windows USN Change
   Journal for NTFS volumes, and cross-platform filesystem event watching via `notify`
   for directories on Linux, macOS, and non-NTFS volumes.
-- Each result shows its file name, containing folder, and type (file or
-  folder, plus read-only, hidden, and system attributes).
+- Each result shows its file name, containing folder, size, modification time,
+  and type (file or folder, plus read-only, hidden, and system attributes).
 - Indexing of all local fixed drives/filesystems by default, or of one directory or
   drive given on the command line.
 - Case-insensitive search by file name or path, with multiple terms, prefix,
@@ -49,7 +49,7 @@ experience built in Rust with strict quality standards.
 - Result ordering that sums a rank per query term: a file name beginning with
   the term ranks first, then a file name containing it, then a matching path.
 - Deterministic case-insensitive ordering for equally ranked results, plus
-  `sort:` terms for name, path, and folder-first ordering.
+  `sort:` terms for name, path, type, size, and modification time.
 - Asynchronous search execution to keep the UI responsive while typing, with
   worker-side queue draining that discards superseded queries during rapid typing.
 - Near-instant search filtering on indexes with hundreds of thousands of files:
@@ -95,7 +95,7 @@ experience built in Rust with strict quality standards.
   volume. Open result lists are refreshed after every applied change batch.
 
 The recursive workspace index skips `target` and `.git` directories. An empty
-query displays the first 200 indexed entries.
+query displays up to `max_results` indexed entries (1,000 by default).
 
 ## Search syntax
 
@@ -122,18 +122,20 @@ A `sort:` term orders the results instead of filtering them:
 | `sort:name` | File name. |
 | `sort:path` | Full path. |
 | `sort:type` | Folders before files. |
+| `sort:size` | File size. |
+| `sort:dm` | Modification time. |
 
 A leading `-`, such as `sort:-name`, reverses the order. Ties are broken by
 relevance and then by the displayed path, so every order is deterministic. The
-last valid `sort:` term wins, and an unknown key such as `sort:size` is searched
-for as ordinary text.
+last valid `sort:` term wins, and an unknown key is searched for as ordinary
+text.
 
 ## Using the window
 
-Clicking the **Name**, **Path**, or **Type** column header sorts by that
-column; clicking it again reverses the order. **View > Sort by** also offers
-relevance and the direction. A `sort:` term typed into the query overrides the
-chosen column.
+Clicking the **Name**, **Path**, **Size**, **Date Modified**, or **Type**
+column header sorts by that column; clicking it again reverses the order.
+**View > Sort by** also offers relevance and the direction. A `sort:` term typed
+into the query overrides the chosen column.
 
 | Shortcut | Action |
 | --- | --- |
@@ -171,7 +173,9 @@ cargo run -- C:\path\to\index
 cargo run -- D:\
 ```
 
-The **Path** column shows each result's containing folder.
+The **Path** column shows each result's containing folder. File and folder icons
+are drawn directly by the interface so they do not depend on optional font
+glyphs.
 
 ## Architecture
 

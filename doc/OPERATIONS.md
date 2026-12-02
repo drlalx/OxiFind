@@ -42,15 +42,33 @@ OxiFind provides high-performance, real-time file searching through two compleme
 
 #### Option A: Inno Setup Installer (`OxiFind-<version>-Setup.exe`)
 * Run the installer. It supports both per-user (`%LOCALAPPDATA%\Programs\OxiFind`) and system-wide installation.
+* Tagged GitHub releases build the installer automatically and publish its SHA-256 checksum.
 * **Optional Tasks:**
   * Add Desktop shortcut.
   * Add OxiFind to the user/system `PATH`.
   * Add **"Search with OxiFind"** to Explorer context menus for drives and folders.
 
-#### Option B: Portable ZIP Package
+#### Option B: MSI Package (`OxiFind-<version>-x86_64.msi`)
+* Per-machine installation to `%ProgramFiles%\OxiFind` for central deployment via Intune, Configuration Manager, or Group Policy. Requires administrator rights.
+* Tagged GitHub releases build the package with WiX Toolset v3.14.1 (`wix/main.wxs`, via `cargo wix`) and publish its SHA-256 checksum.
+* Features: `Application` (executable, Start menu shortcut, documentation; always installed), `Environment` (system `PATH`), and `ContextMenu` ("Search with OxiFind" for folders and drives).
+* Silent installation and removal:
+  ```powershell
+  msiexec /i OxiFind-<version>-x86_64.msi /qn
+  msiexec /i OxiFind-<version>-x86_64.msi /qn ADDLOCAL=Application,Environment
+  msiexec /x OxiFind-<version>-x86_64.msi /qn
+  ```
+* Newer MSI versions upgrade older ones in place. Do not combine the MSI with the Inno Setup installer on the same machine.
+* Build locally with WiX Toolset v3.14.1 and `cargo install cargo-wix --locked --version 0.3.9`:
+  ```powershell
+  cargo build --release
+  cargo wix --no-build --nocapture --output target\wix\OxiFind-<version>-x86_64.msi
+  ```
+
+#### Option C: Portable ZIP Package
 Extract `oxifind.exe` to any folder. No registry entries or administrative installation are required.
 
-#### Option C: Windows Terminal / CLI
+#### Option D: Windows Terminal / CLI
 ```powershell
 # Run GUI
 oxifind.exe
@@ -58,8 +76,14 @@ oxifind.exe
 # Run interactive Terminal User Interface (TUI)
 oxifind.exe --tui
 
-# Search directly from PowerShell / CMD
-oxifind.exe --cli "report sort:relevance"
+# Show CLI options
+oxifind.exe --help
+```
+
+#### Option E: Cargo Installation from Source
+From a repository checkout with the supported Rust toolchain installed:
+```powershell
+cargo install --path . --locked
 ```
 
 ### Linux
@@ -95,7 +119,7 @@ OxiFind caches index snapshots and configuration in platform-specific applicatio
 
 | OS | Cache Directory | Files |
 |---|---|---|
-| **Windows** | `%LOCALAPPDATA%\OxiFind\` | `index.snapshot`, `settings.json` |
+| **Windows** | `%APPDATA%\OxiFind\` | `index.snapshot`, `settings.json` |
 | **Linux** | `~/.local/share/oxifind/` (or `$XDG_DATA_HOME/oxifind`) | `index.snapshot`, `settings.json` |
 | **macOS** | `~/Library/Application Support/OxiFind/` | `index.snapshot`, `settings.json` |
 
@@ -178,7 +202,8 @@ signtool.exe verify /pa /v target\release\oxifind.exe
    * Program executables and icons.
    * Explorer context menu registry entries.
    * PATH environment variable entries.
-   * Application snapshot cache (`%LOCALAPPDATA%\OxiFind`).
+   * Application snapshot cache (`%APPDATA%\OxiFind`; Inno Setup installer only).
+4. The MSI package keeps per-user data in `%APPDATA%\OxiFind`; delete that folder manually to purge snapshots and settings.
 
 ### Linux / macOS Manual Removal
 ```bash

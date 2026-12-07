@@ -37,7 +37,7 @@ egui-ui = ["dep:eframe", "dep:egui_extras"]
 tui = ["dep:ratatui", "dep:crossterm"]
 
 [dependencies]
-eframe = { version = "0.37", optional = true }
+eframe = { version = "0.38", optional = true }
 egui_extras = { version = "0.37", optional = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 crossterm = { version = "0.29", optional = true }

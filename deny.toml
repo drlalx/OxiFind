@@ -2,8 +2,6 @@
 # Keep the license allow list in sync with tests/license_compliance.rs.
 
 [licenses]
-unlicensed = "deny"
-copyleft = "deny"
 allow = [
     "MIT",
     "Apache-2.0",
